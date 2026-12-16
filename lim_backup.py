@@ -944,7 +944,7 @@ class Backup:
 
     def scan_secrets(self, files: List[str], detector: Callable[[str], list]
                      ) -> Tuple[List[str], List[Tuple[str, List[str]]]]:
-        """→ (files for the index, [(path, finding descriptions or the reason for skipping)]."""
+        """→ (files for the index, [(path, finding descriptions or the reason for skipping)])."""
         kept: List[str] = []
         leaked: List[Tuple[str, List[str]]] = []
         for relative in files:
@@ -1191,3 +1191,97 @@ class Backup:
         return code
 
 
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="lim_backup.py",
+        description="Scheduled multi-stage backup of a Hermes Agent home to a removable disk.",
+        epilog="Options marked [config] may also be set in the JSON file given with --config "
+               "(same name, dashes as underscores); an explicit command-line value wins over the file.")
+    parser.add_argument("--config", type=path_arg, default=None, metavar="FILE",
+                        help="JSON file with the [config] options below; unknown keys are an error")
+    parser.add_argument("--home", type=path_arg, default=default_home(),
+                        help="Hermes home [config] (default: $HERMES_HOME, otherwise ~/.hermes)")
+    parser.add_argument("--dest", type=path_arg, default=None,
+                        help="backup directory on the disk [config]; required")
+    parser.add_argument("--vault", type=path_arg, default=None,
+                        help="notes vault mirrored into vault.git [config]; the stage is skipped when not set")
+    parser.add_argument("--log", type=path_arg, default=None,
+                        help="log file [config] (default: <home>/logs/backup.log)")
+    parser.add_argument("--mount-point", type=path_arg, default=None,
+                        help="mount point of the removable disk [config]; required unless --no-mount-check")
+    parser.add_argument("--min-free-gb", type=float, default=2.0,
+                        help="minimum free space on the disk, GiB [config] (default: %(default)s)")
+    parser.add_argument("--keep-absent-days", type=float, default=KEEP_ABSENT_DAYS,
+                        help="generations on the disk without a local pair younger than N days are kept "
+                             "[config] (default: %(default)s)")
+    parser.add_argument("--no-mount-check", action="store_true",
+                        help="do not verify that the disk is mounted [config] (tests only)")
+    parser.add_argument("--integrity-script", type=path_arg, default=None,
+                        help="integrity script, run as \"<script> verify\" [config]; the stage is skipped when not set")
+    parser.add_argument("--secret-detector", type=path_arg, default=None,
+                        help="directory put on sys.path to import the secret detector [config]; "
+                             "without a detector the code repository is not updated")
+    parser.add_argument("--secret-detector-module", default=None,
+                        help="module name inside --secret-detector exposing find_secrets [config] "
+                             "(required together with --secret-detector)")
+    parser.add_argument("--graph-db", default=str(GRAPH_DB),
+                        help="association graph database relative to the home [config] (default: %(default)s)")
+    parser.add_argument("--vault-probe-file", default="README.md",
+                        help="vault file tried first by --check-access, relative to the vault "
+                             "[config] (default: %(default)s)")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="compute and print everything, write and delete nothing")
+    parser.add_argument("--print", action="store_true",
+                        help="repeat the log lines on stdout even when it is not a terminal "
+                             "(--dry-run and --check-access always print)")
+    parser.add_argument("--check-access", action="store_true",
+                        help="only verify that this Python can reach the vault and the disk")
+    args = parser.parse_args(argv)
+    apply_config(parser, args, load_config(parser, args.config), args.config)
+    if args.log is None:
+        args.log = args.home / "logs" / "backup.log"
+    if args.dest is None:
+        parser.error("--dest is required: pass --dest DIR or set \"dest\" in the config file")
+    if not args.no_mount_check and args.mount_point is None:
+        parser.error("--mount-point is required unless --no-mount-check is given: "
+                     "pass --mount-point PATH or set \"mount_point\" in the config file")
+    if (args.secret_detector is None) != (args.secret_detector_module is None):
+        parser.error("--secret-detector and --secret-detector-module must be given together")
+    return args
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = parse_args(argv)
+    backup = Backup(args)
+    lock: Optional[Path] = None
+    try:
+        if not args.dry_run and not args.check_access:   # dry-run and --check-access take no lock
+            lock = backup.acquire_lock()
+        if args.check_access:
+            return backup.check_access()
+        backup.run_step("integrity", backup.step_integrity)
+        backup.run_step("snapshot", backup.step_snapshot)
+        if not backup.run_step("disk", backup.step_disk):
+            return 1 if backup.failed else 0
+        backup.run_step("state snapshots", backup.step_mirror_snapshots)
+        backup.run_step("vault", backup.step_vault_git)
+        backup.run_step("code", backup.step_code_git)
+        backup.run_step("full fsck", backup.step_full_fsck)
+        backup.run_step("graph", backup.step_graph)
+        backup.run_step("full archive", backup.step_full_archive)
+        backup.finish()
+        return 1 if backup.failed else 0
+    except BackupError as exc:
+        if not exc.already_logged:
+            backup.log(f"ERROR: {exc.step}: {exc}")
+        return 1
+    except Exception as exc:  # noqa: BLE001 — unattended night run: any error becomes one log line
+        backup.log(f"ERROR: unexpected error: {type(exc).__name__}: {exc}")
+        return 1
+    finally:
+        if lock is not None:
+            backup.release_lock(lock)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
