@@ -1,0 +1,12 @@
+{
+  "dest": "/path/to/backup-disk/hermes-backup",
+  "mount_point": "/path/to/backup-disk",
+  "vault": "/path/to/notes-vault",
+  "min_free_gb": 2.0,
+  "keep_absent_days": 30.0,
+  "integrity_script": null,
+  "secret_detector": null,
+  "secret_detector_module": null,
+  "graph_db": "lim-graph/graph.db",
+  "vault_probe_file": "README.md"
+}
